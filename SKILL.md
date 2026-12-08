@@ -296,6 +296,88 @@ If any item is FAIL, fix it and re-run. A board ordered with an open DRC error i
 
 ---
 
+## MCP: live KiCad automation
+
+This skill now includes an **MCP server** (`kicad-mcp-server.py`) that connects pi directly to KiCad 7/8/10 on Windows. Instead of only reading guidance, pi can run live commands against your `.kicad_pcb` and `.kicad_sch` files:
+
+- Inspect a board (layers, footprints, nets, dimensions)
+- Create a new board
+- Import a netlist from Eeschema
+- Place footprints at exact coordinates
+- Add copper tracks and vias
+- Set design rules (trace width, clearance, via size)
+- Run DRC and get violations
+- Export Gerbers, drill files, and BOM
+
+### Prerequisites
+
+- KiCad 7, 8, or 10 installed on Windows (confirmed on KiCad 10.0)
+- The KiCad `pcbnew` Python module importable (it ships with KiCad's Python)
+- Install the MCP package into KiCad's Python:
+
+```
+"C:/Program Files/KiCad/10.0/bin/python.exe" -m pip install mcp
+```
+
+### Run the MCP server
+
+From the skill folder:
+
+```
+"C:/Program Files/KiCad/10.0/bin/python.exe" kicad-mcp-server.py
+```
+
+The server speaks stdio and exposes these tools:
+
+| Tool | What it does |
+|------|-------------|
+| `kicad_board_info` | Inspect layers, footprints, nets, board dimensions |
+| `kicad_create_board` | Create a new empty `.kicad_pcb` |
+| `kicad_import_netlist` | Import a `.net` from Eeschema into a board |
+| `kicad_place_footprint` | Place a library footprint at (x, y) on a layer |
+| `kicad_add_track` | Add a copper track between two points on a net |
+| `kicad_add_via` | Add a via on a net |
+| `kicad_run_drc` | Run DRC, return violations or PASS |
+| `kicad_export_gerbers` | Export Gerber files to a folder |
+| `kicad_export_drill` | Export Excellon drill files |
+| `kicad_export_bom` | Export BOM CSV from a schematic |
+| `kicad_set_design_rules` | Set trace width, clearance, via size/drill |
+
+### Connect pi to the MCP server
+
+Add this to your pi MCP client config (adjust paths to match your install):
+
+```json
+{
+  "mcpServers": {
+    "kicad-pcb": {
+      "command": "C:/Program Files/KiCad/10.0/bin/python.exe",
+      "args": ["C:/path/to/kicad-pcb/kicad-mcp-server.py"]
+    }
+  }
+}
+```
+
+Once connected, you can ask pi to, for example:
+
+> "Create a new board at `project.kicad_pcb`, import the netlist, place U1 at (50, 50), add a 0.2mm track from U1 pin 1 to C1 pad 1 on net `VCC`, run DRC, and export Gerbers to `output/`."
+
+### Example end-to-end workflow via MCP
+
+1. `kicad_create_board` → empty `project.kicad_pcb`
+2. `kicad_import_netlist` → bring in the Eeschema netlist
+3. `kicad_board_info` → verify footprints and nets loaded
+4. `kicad_place_footprint` × N → position each part
+5. `kicad_add_track` / `kicad_add_via` → route critical nets
+6. `kicad_set_design_rules` → set your fab's trace/space/via
+7. `kicad_run_drc` → fix any violations, repeat until PASS
+8. `kicad_export_gerbers` + `kicad_export_drill` → manufacturing files
+9. `kicad_export_bom` → parts list for ordering
+
+Then run the pre-order checklist in this skill before placing the fab order.
+
+---
+
 ## Installing this skill
 
 This is a pi skill. Install with:
