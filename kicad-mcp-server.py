@@ -8,21 +8,15 @@ Exposes KiCad board operations as MCP tools so an AI agent (via pi) can:
 
 Requires KiCad 7/8/10 with Python scripting (pcbnew module).
 Run with:  python kicad-mcp-server.py
-Transports: stdio (default). Connect pi to this via its MCP client config.
+Transport: stdio. Connect pi to this via its MCP client config.
 """
 
 import os
 import sys
 import json
 import subprocess
-import tempfile
-from pathlib import Path
 
-# Ensure KiCad's Python can find pcbnew when run outside KiCad.
-KICAD_BIN = r"C:\Program Files\KiCad\10.0\bin"
-KICAD_PYTHON = os.path.join(KICAD_BIN, "python.exe")
-
-# Add KiCad site-packages to path so pcbnew imports work under system python too.
+# Ensure KiCad's Python can find pcbnew.
 _KICAD_SITE = r"C:\Program Files\KiCad\10.0\bin\Lib\site-packages"
 if os.path.isdir(_KICAD_SITE):
     sys.path.insert(0, _KICAD_SITE)
@@ -30,23 +24,17 @@ if os.path.isdir(_KICAD_SITE):
 try:
     import pcbnew
 except ImportError as exc:
-    # Defer the error to tool-call time so the server can still start
-    # and report a helpful message instead of crashing on import.
     pcbnew = None
     _PCBNEW_IMPORT_ERROR = exc
 else:
     _PCBNEW_IMPORT_ERROR = None
 
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import (
-    Tool,
-    TextContent,
-    INVALID_PARAMS,
-    INTERNAL_ERROR,
-)
+from mcp.server.mcpserver import MCPServer
 
-app = Server("kicad-pcb-mcp")
+app = MCPServer(
+    name="kicad-pcb",
+    instructions="Live KiCad PCB automation: inspect boards, place footprints, route tracks, run DRC, export Gerbers/drills/BOM.",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -74,12 +62,10 @@ def _save_board(board, path: str):
 
 
 def _to_mm(nm: float) -> float:
-    """Convert KiCad internal units (nm) to mm."""
     return nm / 1_000_000.0
 
 
 def _to_nm(mm: float) -> int:
-    """Convert mm to KiCad internal units (nm)."""
     return int(round(mm * 1_000_000))
 
 
@@ -107,15 +93,24 @@ def _layer_by_name(name: str):
     return mapping.get(name, pcbnew.F_Cu)
 
 
+_KICAD_BIN = r"C:\Program Files\KiCad\10.0\bin"
+
+
+def _kicad_cli():
+    cli = os.path.join(_KICAD_BIN, "kicad-cli.exe")
+    if not os.path.isfile(cli):
+        raise FileNotFoundError("kicad-cli.exe not found in KiCad bin folder")
+    return cli
+
+
 # ---------------------------------------------------------------------------
-# Tool: kicad_board_info
+# Tools
 # ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_board_info(board_path: str) -> str:
     """
-    Inspect a KiCad PCB file. Returns layers, dimensions, footprints, nets,
-    and DRC-relevant facts.
+    Inspect a KiCad PCB file. Returns layers, dimensions, footprints, nets.
 
     Args:
         board_path: Path to the .kicad_pcb file.
@@ -134,15 +129,11 @@ async def kicad_board_info(board_path: str) -> str:
         })
     nets = []
     for net in board.GetNetsByName().values():
-        nets.append({
-            "name": net.GetNetname(),
-            "code": net.GetNetCode(),
-        })
-    layers = board.GetLayerCount()
+        nets.append({"name": net.GetNetname(), "code": net.GetNetCode()})
     bbox = board.GetBoardEdgesBoundingBox()
     return json.dumps({
         "file": board_path,
-        "layers": layers,
+        "layers": board.GetLayerCount(),
         "board_width_mm": round(_to_mm(bbox.GetWidth()), 2),
         "board_height_mm": round(_to_mm(bbox.GetHeight()), 2),
         "footprints": footprints,
@@ -151,10 +142,6 @@ async def kicad_board_info(board_path: str) -> str:
         "net_count": len(nets),
     }, indent=2)
 
-
-# ---------------------------------------------------------------------------
-# Tool: kicad_create_board
-# ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_create_board(output_path: str) -> str:
@@ -166,48 +153,31 @@ async def kicad_create_board(output_path: str) -> str:
     """
     _require_pcbnew()
     board = pcbnew.BOARD()
-    board.SetBoardAttributes(pcbnew.BoardAttributes())
-    # Default design settings
     design = board.GetDesignSettings()
-    design.SetTraceMinWidth(_to_nm(0.2))   # 0.2 mm min trace
-    design.SetViaMinDiameter(_to_nm(0.6))  # 0.6 mm via
-    design.SetViaMinDrill(_to_nm(0.3))     # 0.3 mm drill
+    design.SetTraceMinWidth(_to_nm(0.2))
+    design.SetViaMinDiameter(_to_nm(0.6))
+    design.SetViaMinDrill(_to_nm(0.3))
     board.Save(output_path)
     return f"Created empty board at {output_path}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: kicad_import_netlist
-# ---------------------------------------------------------------------------
-
 @app.tool()
 async def kicad_import_netlist(board_path: str, netlist_path: str) -> str:
     """
-    Import a Eeschema netlist (.net) into a PCB file.
+    Import a Eeschema netlist (.net) into a PCB file via kicad-cli.
 
     Args:
         board_path: Path to the .kicad_pcb file (will be modified).
         netlist_path: Path to the .net file exported from Eeschema.
     """
-    _require_pcbnew()
-    board = _load_board(board_path)
-    # pcbnew does not expose netlist import directly in headless mode reliably.
-    # Use kicad-cli instead for robustness.
-    cli = os.path.join(KICAD_BIN, "kicad-cli.exe")
-    if not os.path.isfile(cli):
-        raise FileNotFoundError("kicad-cli.exe not found in KiCad bin folder")
     result = subprocess.run(
-        [cli, "pcb", "netlist-import", board_path, netlist_path],
+        [_kicad_cli(), "pcb", "netlist-import", board_path, netlist_path],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
         raise RuntimeError(f"kicad-cli netlist import failed: {result.stderr}")
     return f"Imported netlist {netlist_path} into {board_path}"
 
-
-# ---------------------------------------------------------------------------
-# Tool: kicad_place_footprint
-# ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_place_footprint(
@@ -233,12 +203,11 @@ async def kicad_place_footprint(
     """
     _require_pcbnew()
     board = _load_board(board_path)
-    # Load footprint from library
     fp = pcbnew.FootprintLoad(board, f"{footprint_lib}:{footprint_name}")
     if fp is None:
         raise RuntimeError(
             f"Could not load footprint {footprint_lib}:{footprint_name}. "
-            "Check the footprint library name and that the library is registered."
+            "Check the footprint library name and registration."
         )
     fp.SetReference(reference)
     fp.SetPosition(_point(x_mm, y_mm))
@@ -247,10 +216,6 @@ async def kicad_place_footprint(
     _save_board(board, board_path)
     return f"Placed {reference} ({footprint_lib}:{footprint_name}) at ({x_mm}, {y_mm}) on {layer}"
 
-
-# ---------------------------------------------------------------------------
-# Tool: kicad_add_track
-# ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_add_track(
@@ -278,7 +243,8 @@ async def kicad_add_track(
     board = _load_board(board_path)
     net_obj = board.GetNetByName(net)
     if net_obj is None:
-        raise RuntimeError(f"Net '{net}' not found in board. Available nets: {[n.GetNetname() for n in board.GetNetsByName().values()]}")
+        available = [n.GetNetname() for n in board.GetNetsByName().values()]
+        raise RuntimeError(f"Net '{net}' not found. Available nets: {available}")
     track = pcbnew.TRACK(board)
     track.SetStart(_point(x1_mm, y1_mm))
     track.SetEnd(_point(x2_mm, y2_mm))
@@ -289,10 +255,6 @@ async def kicad_add_track(
     _save_board(board, board_path)
     return f"Added {width_mm}mm track on {net} from ({x1_mm},{y1_mm}) to ({x2_mm},{y2_mm}) on {layer}"
 
-
-# ---------------------------------------------------------------------------
-# Tool: kicad_add_via
-# ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_add_via(
@@ -329,10 +291,6 @@ async def kicad_add_via(
     return f"Added via on {net} at ({x_mm}, {y_mm}) d={diameter_mm}mm drill={drill_mm}mm"
 
 
-# ---------------------------------------------------------------------------
-# Tool: kicad_run_drc
-# ---------------------------------------------------------------------------
-
 @app.tool()
 async def kicad_run_drc(board_path: str) -> str:
     """
@@ -344,7 +302,6 @@ async def kicad_run_drc(board_path: str) -> str:
     _require_pcbnew()
     board = _load_board(board_path)
     drc = pcbnew.DRC(board)
-    # DRC.ReportErrors returns a list of error strings in newer KiCad
     try:
         errors = drc.ReportErrors()
     except Exception:
@@ -357,25 +314,18 @@ async def kicad_run_drc(board_path: str) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Tool: kicad_export_gerbers
-# ---------------------------------------------------------------------------
-
 @app.tool()
 async def kicad_export_gerbers(board_path: str, output_dir: str) -> str:
     """
-    Export Gerber files from a board.
+    Export Gerber files from a board via kicad-cli.
 
     Args:
         board_path: Path to the .kicad_pcb file.
         output_dir: Directory where Gerbers will be written.
     """
-    cli = os.path.join(KICAD_BIN, "kicad-cli.exe")
-    if not os.path.isfile(cli):
-        raise FileNotFoundError("kicad-cli.exe not found")
     os.makedirs(output_dir, exist_ok=True)
     result = subprocess.run(
-        [cli, "pcb", "plot", "--gerber", "--output", output_dir, board_path],
+        [_kicad_cli(), "pcb", "plot", "--gerber", "--output", output_dir, board_path],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -384,23 +334,18 @@ async def kicad_export_gerbers(board_path: str, output_dir: str) -> str:
     return f"Exported {len(files)} Gerber files to {output_dir}: {', '.join(sorted(files))}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: kicad_export_drill
-# ---------------------------------------------------------------------------
-
 @app.tool()
 async def kicad_export_drill(board_path: str, output_dir: str) -> str:
     """
-    Export Excellon drill files from a board.
+    Export Excellon drill files from a board via kicad-cli.
 
     Args:
         board_path: Path to the .kicad_pcb file.
         output_dir: Directory where drill files will be written.
     """
-    cli = os.path.join(KICAD_BIN, "kicad-cli.exe")
     os.makedirs(output_dir, exist_ok=True)
     result = subprocess.run(
-        [cli, "pcb", "export", "drill", "--output", output_dir, board_path],
+        [_kicad_cli(), "pcb", "export", "drill", "--output", output_dir, board_path],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -409,32 +354,23 @@ async def kicad_export_drill(board_path: str, output_dir: str) -> str:
     return f"Exported drill files to {output_dir}: {', '.join(sorted(files))}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: kicad_export_bom
-# ---------------------------------------------------------------------------
-
 @app.tool()
 async def kicad_export_bom(schematic_path: str, output_path: str) -> str:
     """
-    Export a BOM from a schematic using kicad-cli.
+    Export a BOM from a schematic via kicad-cli.
 
     Args:
         schematic_path: Path to the .kicad_sch file.
         output_path: Path where the BOM CSV will be written.
     """
-    cli = os.path.join(KICAD_BIN, "kicad-cli.exe")
     result = subprocess.run(
-        [cli, "sch", "export", "bom", "--output", output_path, schematic_path],
+        [_kicad_cli(), "sch", "export", "bom", "--output", output_path, schematic_path],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
         raise RuntimeError(f"BOM export failed: {result.stderr}")
     return f"Exported BOM to {output_path}"
 
-
-# ---------------------------------------------------------------------------
-# Tool: kicad_set_design_rules
-# ---------------------------------------------------------------------------
 
 @app.tool()
 async def kicad_set_design_rules(
@@ -468,15 +404,6 @@ async def kicad_set_design_rules(
 # Main
 # ---------------------------------------------------------------------------
 
-async def main():
-    async with stdio_server() as (read_stream, write_stream):
-        await app.run(
-            read_stream,
-            write_stream,
-            app.create_initialization_options(),
-        )
-
-
 if __name__ == "__main__":
     import asyncio
-    asyncio.run(main())
+    asyncio.run(app.run_stdio_async())
