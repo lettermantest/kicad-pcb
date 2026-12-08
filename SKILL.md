@@ -1,6 +1,6 @@
 ---
 name: kicad-pcb
-description: "Accurate PCB design in KiCad: schematic capture, footprints, board layout, DRC, and manufacturing output. End-to-end flow for turning any idea into a fab-ready board."
+description: "Accurate PCB design in KiCad: schematic capture, footprints, board layout, DRC, manufacturing output, and MCP-based live automation. End-to-end flow for turning any idea into a fab-ready board."
 allowed-tools: Read, Write, Edit, Bash, Glob, Grep
 ---
 
@@ -10,9 +10,9 @@ allowed-tools: Read, Write, Edit, Bash, Glob, Grep
 >
 > This skill walks you through the full KiCad flow with an accuracy-first mindset:
 > schematic capture, footprint creation/verification, PCB layout, design rule checks,
-> and manufacturing output. It is written for anyone — whether you are laying out your
-> first board or your fiftieth — and it emphasizes checks that catch mistakes before
-> they become expensive spins.
+> manufacturing output, and live automation via an MCP server that connects pi directly
+> to KiCad. Written for anyone — whether you are laying out your first board or your
+> fiftieth — and emphasizes checks that catch mistakes before they become expensive spins.
 
 ## Core principle: verify at every step
 
@@ -220,6 +220,16 @@ When a part isn't in the library:
 
 Re-run DRC after every change. Do not order boards until DRC is 100% clean.
 
+### DRC via CLI
+
+You can also run DRC from the command line with kicad-cli:
+
+```
+"C:/Program Files/KiCad/10.0/bin/kicad-cli.exe" pcb drc board.kicad_pcb
+```
+
+This saves a `board-drc.rpt` file with all violations.
+
 ---
 
 ## 8. Manufacturing output
@@ -345,20 +355,21 @@ The server speaks stdio and exposes these tools:
 
 ### Connect pi to the MCP server
 
-Add this to your pi MCP client config (adjust paths to match your install):
+Register with pi's MCP client (global config):
 
-```json
-{
-  "mcpServers": {
-    "kicad-pcb": {
-      "command": "C:/Program Files/KiCad/10.0/bin/python.exe",
-      "args": ["C:/path/to/kicad-pcb/kicad-mcp-server.py"]
-    }
-  }
-}
+```
+pi mcp add kicad-pcb -- "C:/Program Files/KiCad/10.0/bin/python.exe" "C:/path/to/kicad-pcb/kicad-mcp-server.py"
 ```
 
-Once connected, you can ask pi to, for example:
+Verify it's connected:
+
+```
+pi mcp list
+```
+
+You should see `kicad-pcb` listed with its 11 tools.
+
+Once connected, you can ask pi directly:
 
 > "Create a new board at `project.kicad_pcb`, import the netlist, place U1 at (50, 50), add a 0.2mm track from U1 pin 1 to C1 pad 1 on net `VCC`, run DRC, and export Gerbers to `output/`."
 
@@ -378,12 +389,61 @@ Then run the pre-order checklist in this skill before placing the fab order.
 
 ---
 
+## Example: creating a board programmatically
+
+The file `examples/create_basic_board.py` shows how to build a board from scratch using KiCad's Python API (the same API the MCP server wraps). It creates a 50×40 mm 2-layer board with:
+
+- J1: 2-pin through-hole header at (15, 20)
+- R1: resistor at (30, 20)
+- D1: LED at (30, 10)
+- Tracks: VCC → R1 → LED1, LED cathode → via → GND, J1 pin2 → via → GND
+- Vias: 2 GND vias
+
+Run it:
+
+```
+"C:/Program Files/KiCad/10.0/bin/python.exe" examples/create_basic_board.py
+```
+
+This produces `basic_board.kicad_pcb` which you can open in KiCad to refine interactively.
+
+### KiCad 10.0 Python API notes (learned the hard way)
+
+If you write your own Python automation against `pcbnew`, keep these KiCad 10.0-specific details in mind:
+
+| Task | Correct API | Common mistake |
+|------|------------|----------------|
+| Position point | `pcbnew.VECTOR2I_MM(x, y)` | `pcbnew.wxPoint(x, y)` — wrong type |
+| Pad creation | `pcbnew.PAD(module)` | `pcbnew.D_PAD(module)` — doesn't exist |
+| Pad size | `pad.SetSize(pcbnew.VECTOR2I(w_nm, h_nm))` | `pad.SetSize(wxSize(...))` — wrong type |
+| Pad drill | `pad.SetDrillSize(pcbnew.VECTOR2I(d_nm, d_nm))` | `pad.SetDrill(nm)` — doesn't exist |
+| Pad layer | `pad.SetLayer(pcbnew.F_Cu)` | often forgotten, pads land on wrong copper |
+| Board connectivity | `board.BuildConnectivity()` | `board.BuildReconnectivityMap()` — doesn't exist |
+| Design rules | `design.m_TrackMinWidth = nm` | `design.SetTraceMinWidth(...)` — doesn't exist |
+| DRC | `pcbnew.WriteDRCReport(board, file, units, all)` | `pcbnew.DRC(board)` — doesn't exist |
+
+Always set `pad.SetLayer()` explicitly — if you don't, SMD pads may default to `B.Cu` and cause shorting / solder mask bridge DRC errors.
+
+### Boards made programmatically need DRC cleanup
+
+A board created purely through `pcbnew` will almost always have DRC violations on first save. Common ones:
+
+- **Shorting items / solder mask bridge** — pads from different nets too close; fix spacing or check pad layers.
+- **Track dangling** — track endpoints not centered on pads; nudge endpoints in KiCad interactively.
+- **Via dangling** — via not connected on both layers; add a track on the back layer or move the via.
+- **Copper edge clearance** — pads/tracks within 0.5 mm of `Edge.Cuts`; move components inward.
+- **Unconnected pads** — pad not linked to a track/via; route the missing connection.
+
+Open the board in KiCad, run **Inspect > Design Rules Checker**, and fix each violation interactively before ordering.
+
+---
+
 ## Installing this skill
 
 This is a pi skill. Install with:
 
 ```
-npx skills add <your-github-username>/kicad-pcb
+npx skills add lettermantest/kicad-pcb
 ```
 
 Or clone this repo and point pi at the local folder:
